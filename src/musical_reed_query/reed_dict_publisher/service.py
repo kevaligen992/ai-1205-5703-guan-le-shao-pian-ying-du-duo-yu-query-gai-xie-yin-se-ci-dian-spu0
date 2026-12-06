@@ -8,6 +8,7 @@ from typing import Any
 
 from musical_reed_query.core import ReedDomainError
 from musical_reed_query.discontinued_lot_gate.contracts import DiscontinuedLotRule, LotDisposition
+from musical_reed_query.discontinued_lot_gate.lot_recall_guard import validate_lot_windows
 from musical_reed_query.discontinued_lot_gate.service import DiscontinuedLotGateService
 from musical_reed_query.mouthpiece_syngraph.contracts import CatalogSkuNode, RewriteEdge
 from musical_reed_query.mouthpiece_syngraph.service import MouthpieceSyngraphService
@@ -125,7 +126,7 @@ class ReedDictPublisherService:
         notes: str = "",
         actor: str = "lexicon_admin",
     ) -> EditionDeployOutcome:
-        """Validate graph acyclicity, commit with optimistic lock, and invalidate downstream caches."""
+        """Validate graph acyclicity and lot windows, commit with optimistic lock, invalidate caches."""
         edges = _extract_rewrite_edges(payload)
         if self._syngraph is not None and edges:
             cycle_diag = self._syngraph.validate_graph(edges)
@@ -136,6 +137,17 @@ class ReedDictPublisherService:
                     http_status=422,
                     details=cycle_diag.to_dict(),
                 )
+
+        if "lots" in payload:
+            try:
+                validate_lot_windows(list(payload.get("lots") or ()))
+            except ValueError as exc:
+                raise ReedDomainError(
+                    "ERR_INVALID_LOT_WINDOW",
+                    f"Rejected edition {edition_id}: {exc}",
+                    http_status=422,
+                    details={"edition_id": edition_id, "offending_lots": list(payload.get("lots") or ())},
+                ) from exc
 
         prev = self._store.get_active_edition()
         prev_ver = prev.version_num if prev is not None else None

@@ -6,7 +6,7 @@
 
 ## 核心能力与独立子包
 
-源码位于 `src/musical_reed_query/`，按严格无环依赖划分为 7 个物理隔离领域子包：
+源码位于 `src/musical_reed_query/`，按严格无环依赖划分为 8 个物理隔离领域子包：
 
 1. `reed_strength_lexer`：FR/DE/EN/ZH 多语哨片词法分析，支持组合音标、全角数字、Unicode 分数（`3½`）与 Emoji 混排下的精确原文字符 `[char_start, char_end)` 及 UTF-8 字节偏移对齐。
 2. `cane_cut_normalizer`：Vandoren Traditional/V12/V21/JAVA、D'Addario Reserve、Rico Royal、Gonzalez FOF/GD 等切口分段线性刚度标定，结合笛头风口间隙（mm）与 Facing 长度计算兼容窗口。
@@ -15,12 +15,13 @@
 5. `timbre_logit_scorer`：极端大值稳定的 `logsumexp/softmax`（对比高精度 `Decimal` 基线）、黄金分割优化温度缩放校准（降低 ECE）以及自由能 OOD 拒识。
 6. `reed_dict_publisher`：SQLite WAL 乐观锁（`expected_version` CAS）词典发版与原子回滚，并在切换时自动向 `mouthpiece_syngraph`、`discontinued_lot_gate`、`timbre_logit_scorer` 传播 `(edition_id, config_hash)` 失效陈旧缓存。
 7. `reed_rewrite_ledger`：SHA-256 哈希链 SQLite WAL 审计账本，记录查询改写单与版本变更事件，支持全链完整性校验与原子 JSON 快照导出。
+8. `query_receipt_gate`：每单幂等询单回执（可下单/阻断/拒识三态）与替补凭证，同单重试沿用首张回执（不重复生成阻断单、不重复占用替补批次），支持晚到召回按生效时点再确认、写错切口不越权放行，以及错版词典回滚后按 `FULL` / `AFFECTED_LOTS_ONLY` 显式定界的回执重算。
 
 ## 目录结构
 
 - `configs/reed_policy.json`：默认束搜索、刚度漂移容限、校准温度与 OOD 能量阈值配置。
 - `sample_data/`：包含多品牌哨片目录与改写边（`reed_catalog_v2.json`）、含多时区与边界切换的停产批号规则（`discontinued_lots.json`）及多语测试查询集（`multilingual_queries.json`）。
-- `tests/`：8 个独立单元测试与端到端集成测试文件（48 条 `unittest` 用例）。
+- `tests/`：9 个独立单元测试与端到端集成测试文件（62 条 `unittest` 用例）。
 
 ## 快速运行（CLI / HTTP API / Docker）
 

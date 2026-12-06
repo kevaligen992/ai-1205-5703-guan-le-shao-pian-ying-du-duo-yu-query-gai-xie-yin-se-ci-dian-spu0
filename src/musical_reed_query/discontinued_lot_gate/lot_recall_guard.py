@@ -55,6 +55,25 @@ def build_lot_rules_from_records(records: list[dict[str, Any]]) -> tuple[Discont
     return tuple(rules)
 
 
+def validate_lot_windows(records: list[dict[str, Any]]) -> None:
+    """Reject inverted (valid_from >= valid_until) lot windows before an edition is committed.
+
+    Raises ``ValueError`` carrying every offending lot so a single deploy attempt reports all
+    inverted windows at once.
+    """
+    offenders: list[str] = []
+    for item in records:
+        v_from = parse_utc_timestamp(item["valid_from"])
+        v_until = parse_utc_timestamp(item["valid_until"])
+        if v_from >= v_until:
+            offenders.append(
+                f"{item.get('lot_code', 'UNKNOWN')}["
+                f"valid_from={v_from.isoformat()} >= valid_until={v_until.isoformat()}]"
+            )
+    if offenders:
+        raise ValueError("Inverted lot validity windows rejected: " + "; ".join(offenders))
+
+
 def detect_window_overlaps(
     rules: tuple[DiscontinuedLotRule, ...] | list[DiscontinuedLotRule],
 ) -> tuple[LotOverlapConflict, ...]:

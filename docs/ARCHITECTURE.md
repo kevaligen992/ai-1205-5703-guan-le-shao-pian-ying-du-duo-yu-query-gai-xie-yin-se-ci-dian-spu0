@@ -15,6 +15,7 @@
 | `音色对数几率校准与拒识` | 计算稳定 LogSumExp/Softmax、温度缩放 ECE 与能量 OOD 拒识 | `src/musical_reed_query/timbre_logit_scorer/acoustic_calibrator.py` `src/musical_reed_query/timbre_logit_scorer/contracts.py` `src/musical_reed_query/timbre_logit_scorer/service.py` | `tests/test_timbre_logit_scorer.py` |
 | `词典 WAL 发版与传播器` | 乐观锁提交/回滚词典版本并联动下游三模块缓存失效 | `src/musical_reed_query/reed_dict_publisher/lexicon_wal.py` `src/musical_reed_query/reed_dict_publisher/contracts.py` `src/musical_reed_query/reed_dict_publisher/service.py` | `tests/test_reed_dict_publisher.py` |
 | `改写流水与完整性账本` | 写入 SHA-256 哈希链审计日志并支持防篡改校验与快照导出 | `src/musical_reed_query/reed_rewrite_ledger/audit_archive.py` `src/musical_reed_query/reed_rewrite_ledger/contracts.py` `src/musical_reed_query/reed_rewrite_ledger/service.py` | `tests/test_reed_rewrite_ledger.py` |
+| `询单回执闸` | 每单幂等回执、重试复用、替补批次预留、晚到召回再确认与回滚有界重算 | `src/musical_reed_query/query_receipt_gate/receipt_store.py` `src/musical_reed_query/query_receipt_gate/contracts.py` `src/musical_reed_query/query_receipt_gate/service.py` | `tests/test_query_receipt_gate.py` |
 
 ## 关键工程约束与不变量
 
@@ -28,3 +29,8 @@
 | INV-06 | 法德中英混排含全角数字、Unicode 分数 `3½`、组合音标与 Emoji：逐字符簇建立对齐表映射至原始字符切片及 UTF-8 字节区间 | `src/musical_reed_query/reed_strength_lexer/strength_tokenizer.py:111` | `tests/test_reed_strength_lexer.py::TestReedStrengthLexer::test_anti_naive_nfkc_combining_marks_and_fullwidth` |
 | INV-07 | 束搜索偏向极短路径、出现重复节点循环或把软号改写成硬号：Wu 长度归一化 + `no_repeat_ngram` 阻断 + 乐器/切口/刚度漂移转移掩码 | `src/musical_reed_query/mouthpiece_syngraph/compat_graph.py:134` | `tests/test_mouthpiece_syngraph.py::TestMouthpieceSyngraph::test_beam_blocks_soft_to_hard_and_cut_mismatch` |
 | INV-08 | 发布新词典或回滚后下游仍命中旧配置下的缓存结果：缓存键绑定 `(edition_id, config_hash)`，发版/回滚触发三模块 `invalidate_edition` | `src/musical_reed_query/reed_dict_publisher/service.py:176` | `tests/test_pipeline_e2e.py::TestPipelineEndToEnd::test_cross_module_config_propagation_invariant` |
+| INV-09 | 同单重试重复出回执/重复占替补：幂等键 + 部分唯一索引保证每单仅一张活跃回执，重试原样复用首张，替补预留 `UNIQUE(order_id, blocked_lot_code)` 只占一次 | `src/musical_reed_query/query_receipt_gate/receipt_store.py:26` | `tests/test_query_receipt_gate.py::TestQueryReceiptGate::test_retry_reuses_first_receipt_no_duplicate_ticket_or_reservation` |
+| INV-10 | 晚到召回按生效时点裁决：再确认以 `recheck_at` 重跑半开窗，生效前保留原回执、生效后取代为阻断回执 | `src/musical_reed_query/query_receipt_gate/service.py:183` | `tests/test_query_receipt_gate.py::TestLateRecallReconfirm` |
+| INV-11 | 写错切口借道规避召回：批号权威裁决，批号命中活动召回即阻断并标注 `LOT_RECALL_SKU_MISMATCH_BLOCKED` | `src/musical_reed_query/discontinued_lot_gate/service.py:119` | `tests/test_query_receipt_gate.py::TestLotAuthoritativeGuard::test_recalled_lot_with_wrong_cut_cannot_bypass_gate` |
+| INV-12 | 错版词典回滚重算边界：受影响批号取坏/目标版本规则差异，`FULL` 与 `AFFECTED_LOTS_ONLY` 由系统显式定界，错误可下单必纠正、无关历史回执不推翻 | `src/musical_reed_query/pipeline.py:386` | `tests/test_query_receipt_gate.py::TestRollbackReceiptRework` |
+| INV-13 | 倒挂有效窗发版：提交前 `validate_lot_windows` 拒收并返回 `ERR_INVALID_LOT_WINDOW`（422），活动指针不变 | `src/musical_reed_query/reed_dict_publisher/service.py:140` | `tests/test_query_receipt_gate.py::TestInvertedWindowRejection` |

@@ -12,6 +12,7 @@ from urllib.parse import parse_qs, urlparse
 
 from musical_reed_query.core import ReedDomainError
 from musical_reed_query.pipeline import ReedQueryPipeline
+from musical_reed_query.query_receipt_gate import ReworkScope
 
 ROUTE_INDEX: tuple[dict[str, str], ...] = (
     {"method": "GET", "path": "/healthz", "module": "core", "description": "Service liveness and active edition hash"},
@@ -24,7 +25,8 @@ ROUTE_INDEX: tuple[dict[str, str], ...] = (
     {"method": "POST", "path": "/api/v1/reeds/query", "module": "pipeline", "description": "End-to-end reed query rewrite and block decision"},
     {"method": "GET", "path": "/api/v1/reeds/dict/active", "module": "reed_dict_publisher", "description": "Inspect active dictionary edition & cache stats"},
     {"method": "POST", "path": "/api/v1/reeds/dict/deploy", "module": "reed_dict_publisher", "description": "Optimistic-lock dictionary deploy & cache invalidation"},
-    {"method": "POST", "path": "/api/v1/reeds/dict/rollback", "module": "reed_dict_publisher", "description": "Atomic edition rollback & cache invalidation"},
+    {"method": "POST", "path": "/api/v1/reeds/dict/rollback", "module": "reed_dict_publisher", "description": "Atomic edition rollback, cache invalidation & bounded receipt rework"},
+    {"method": "POST", "path": "/api/v1/reeds/receipt/reconfirm", "module": "query_receipt_gate", "description": "Re-confirm an order receipt against late-effective recall rules"},
     {"method": "GET", "path": "/api/v1/reeds/ledger", "module": "reed_rewrite_ledger", "description": "Recent hash-chained ledger entries & verification"},
 )
 
@@ -171,6 +173,7 @@ def make_handler(pipeline: ReedQueryPipeline) -> type[BaseHTTPRequestHandler]:
                     res = pipeline.run_query(
                         str(body.get("query", "")),
                         query_id=str(body.get("query_id", "HTTP-Q")),
+                        order_id=body.get("order_id"),
                         mouthpiece_tip_mm=body.get("mouthpiece_tip_mm"),
                         mouthpiece_facing=body.get("mouthpiece_facing"),
                         target_timbre=body.get("target_timbre"),
@@ -203,11 +206,40 @@ def make_handler(pipeline: ReedQueryPipeline) -> type[BaseHTTPRequestHandler]:
                             "rollback requires expected_version",
                             http_status=400,
                         )
+                    scope_raw = body.get("receipt_rework_scope")
+                    if scope_raw:
+                        try:
+                            rework_scope = ReworkScope(str(scope_raw).upper())
+                        except ValueError:
+                            raise ReedDomainError(
+                                "ERR_BAD_REWORK_SCOPE",
+                                f"Unknown receipt_rework_scope: {scope_raw}",
+                                http_status=400,
+                                details={"allowed": [s.value for s in ReworkScope]},
+                            )
+                    else:
+                        rework_scope = None
                     outcome = pipeline.rollback_edition(
                         expected_version=int(body["expected_version"]),
                         target_version=body.get("target_version"),
+                        remediate_receipts=bool(body.get("remediate_receipts", True)),
+                        rework_scope=rework_scope,
                     )
-                    self._send_json(HTTPStatus.OK, outcome.to_dict())
+                    self._send_json(HTTPStatus.OK, outcome)
+                    return
+
+                if path == "/api/v1/reeds/receipt/reconfirm":
+                    if "order_id" not in body or "recheck_at" not in body:
+                        raise ReedDomainError(
+                            "ERR_MISSING_FIELDS",
+                            "reconfirm requires order_id and recheck_at",
+                            http_status=400,
+                        )
+                    result = pipeline.reconfirm_order(
+                        order_id=str(body["order_id"]),
+                        recheck_at=str(body["recheck_at"]),
+                    )
+                    self._send_json(HTTPStatus.OK, result)
                     return
 
                 self._send_json(HTTPStatus.NOT_FOUND, {"error_code": "ERR_NOT_FOUND", "path": path})

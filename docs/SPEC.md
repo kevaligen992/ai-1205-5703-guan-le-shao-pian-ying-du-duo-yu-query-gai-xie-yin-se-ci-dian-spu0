@@ -9,7 +9,8 @@
 | `mouthpiece_syngraph` | `(brand, cut, instrument, stiffness_index, mouthpiece_tip_mm)` + 图边集 `RewriteEdge` | `RewriteGraphResult`（含 `RewriteCandidate` 列表、`CycleDiagnostic`、`pruned_mismatch_count`） | 环图返回 `CYCLE_REJECTED` 与 `ERR_SYNONYM_CYCLE`；有效跨牌改写受 `max_stiffness_step`、`max_total_stiffness_drift` 与 `cut_style` 转移掩码约束 |
 | `discontinued_lot_gate` | `(lot_code, sku_id, evaluated_at)` | `LotBlockDecision`（停产旧批次阻断单：`blocked`、`disposition`、`matched_window`、`overlap_detected`） | 所有时刻归一化为 UTC，严格执行半开区间 `[valid_from, valid_until)`，区间重叠标注 `OVERLAP_CONFLICT` |
 | `timbre_logit_scorer` | `(target_timbre, target_stiffness, candidates, lexical_coverage)` | `TimbreScoreResult`（`calibrated_prob`、`free_energy`、`is_ood`、`ood_reason`） | 空候选返回 `EMPTY_CANDIDATES`，自由能或距离越界返回 `OOD_REJECTED` |
-| `reed_dict_publisher` | `(edition_id, payload, expected_version)` 或 `rollback_edition(expected_version)` | `EditionDeployOutcome`（含 `invalidated_caches` 计数） | 版本号不匹配抛出 `ERR_STALE_VERSION_CONFLICT`（HTTP 409），含环词典抛出 `ERR_SYNONYM_CYCLE`（HTTP 422） |
+| `reed_dict_publisher` | `(edition_id, payload, expected_version)` 或 `rollback_edition(expected_version)` | `EditionDeployOutcome`（含 `invalidated_caches` 计数） | 版本号不匹配抛出 `ERR_STALE_VERSION_CONFLICT`（HTTP 409），含环词典抛出 `ERR_SYNONYM_CYCLE`（HTTP 422），倒挂有效窗（`valid_from >= valid_until`）抛出 `ERR_INVALID_LOT_WINDOW`（HTTP 422） |
+| `query_receipt_gate` | `(order_id, 原始询单要素, lot_decision)` 或 `reconfirm_order(order_id, recheck_at)` / `remediate_after_rollback(scope)` | `QueryReceipt`（`ORDERABLE`/`BLOCKED`/`OOD_REJECTED`）、`SubstitutionVoucher`、`ReceiptRemediationResult` | 每单按幂等键仅发一张回执；同单重试沿用首张（`RETRY_REUSED_FIRST_RECEIPT`），不重复生成阻断单、不重复占用替补批次；晚到召回按再确认时点半开窗裁决；回滚重算边界由 `ReworkScope`（`FULL` / `AFFECTED_LOTS_ONLY`）显式确定 |
 | `reed_rewrite_ledger` | `RewriteLedgerRecord` / `EditionTransitionEvent` | `LedgerVerificationReport` 与审计序列 | 每条记录绑定 `prev_hash` 与 `entry_hash`（SHA-256），支持全链篡改检测与原子 JSON 快照导出 |
 
 ## 2. 核心数学公式与数值容限
@@ -39,3 +40,12 @@
 | `BLOCKED_RECALL` / `DISCONTINUED_NO_REWRITE` | 批号处于 UTC 半开召回/停产窗口 | 生成停产旧批次阻断单并剔除不合规候选 |
 | `OVERLAP_CONFLICT` | 同批号同 SKU 存在重叠有效时间窗 | 保留高优先级规则并在诊断信息中显式标记冲突 |
 | `OOD_REJECTED` | 自由能超阈或非木管乐器查询 | 阻断高置信误放行，返回空推荐列表与拒识理由 |
+| `ERR_INVALID_LOT_WINDOW` | 发版载荷含倒挂有效窗 `valid_from >= valid_until` | 词典事务提交前拒收（HTTP 422），活动版本指针保持不变 |
+| `LOT_RECALL_SKU_MISMATCH_BLOCKED` | 携召回批号但所填切口/SKU 与召回规则不匹配 | 批号身份权威：仍按召回阻断，禁止借写错切口越权放行 |
+
+## 4. 询单回执与回滚重算不变式
+
+- **每单一回执不变式**：幂等键 `SHA-256(order_id, 原文, 批号, 评估时刻, 笛头参数, 音色)` 标识同一笔询单；`query_receipts` 上的部分唯一索引 `WHERE superseded_by IS NULL` 保证每个幂等键任意时刻仅有一张活跃回执。
+- **重试不扩单不变式**：同单重试直接返回首张回执（含原阻断单与替补凭证），不新增 `QUERY_REWRITE` 账本行，`substitution_reservations` 的 `UNIQUE(order_id, blocked_lot_code)` 保证替补批次只占用一次。
+- **晚到召回不变式**：再确认以 `recheck_at` 为评估时刻重跑半开区间 `[valid_from, valid_until)`；规则生效前保留原回执，生效后以取代（supersede）方式追加阻断回执，旧回执作为历史保留而非物理删除。
+- **回滚重算边界不变式**：受影响批号集合 = 坏版本与回滚目标版本批号规则的内容差异（含被删召回、新增/改窗规则）；`AFFECTED_LOTS_ONLY` 仅重算触达这些批号的回执，无关历史回执保持原样；任一模式下错误留在 `ORDERABLE` 的回执必须被纠正为 `BLOCKED`。

@@ -10,6 +10,7 @@
   "temperature": 1.35,
   "ood_energy_threshold": -1.45,
   "ood_distance_threshold": 3.2,
+  "receipt_rework_scope": "AFFECTED_LOTS_ONLY",
   "default_cut_compatibility": {
     "filed": ["filed", "hybrid"],
     "unfiled": ["unfiled", "hybrid"],

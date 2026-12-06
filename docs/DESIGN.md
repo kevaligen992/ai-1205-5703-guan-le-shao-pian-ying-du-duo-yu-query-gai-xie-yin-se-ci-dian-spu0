@@ -21,6 +21,7 @@
 | 音色对数几率校准与拒识 | 计算稳定 LogSumExp/Softmax、温度缩放 ECE 与能量 OOD 拒识 | `POST /api/v1/reeds/score-timbre` | `src/musical_reed_query/timbre_logit_scorer/acoustic_calibrator.py` `src/musical_reed_query/timbre_logit_scorer/contracts.py` `src/musical_reed_query/timbre_logit_scorer/service.py` | `tests/test_timbre_logit_scorer.py` |
 | 词典 WAL 发版与传播器 | 乐观锁提交/回滚词典版本并联动下游三模块缓存失效 | `POST /api/v1/reeds/dict/deploy` | `src/musical_reed_query/reed_dict_publisher/lexicon_wal.py` `src/musical_reed_query/reed_dict_publisher/contracts.py` `src/musical_reed_query/reed_dict_publisher/service.py` | `tests/test_reed_dict_publisher.py` |
 | 改写流水与完整性账本 | 写入 SHA-256 哈希链审计日志并支持防篡改校验与快照导出 | `GET /api/v1/reeds/ledger` | `src/musical_reed_query/reed_rewrite_ledger/audit_archive.py` `src/musical_reed_query/reed_rewrite_ledger/contracts.py` `src/musical_reed_query/reed_rewrite_ledger/service.py` | `tests/test_reed_rewrite_ledger.py` |
+| 询单回执闸 | 每单幂等发放一张回执（可下单/阻断/拒识）、重试复用、替补批次预留、晚到召回再确认与回滚有界重算 | `POST /api/v1/reeds/query` `POST /api/v1/reeds/receipt/reconfirm` | `src/musical_reed_query/query_receipt_gate/receipt_store.py` `src/musical_reed_query/query_receipt_gate/contracts.py` `src/musical_reed_query/query_receipt_gate/service.py` | `tests/test_query_receipt_gate.py` |
 
 ## 3. 边界条件与可靠性设计
 
@@ -36,6 +37,11 @@
 | 多字节混排与偏移映射保真 | 法德中英混排含全角数字、Unicode 分数 `3½`、组合音标与 Emoji；直觉处理易导致：先做 NFKC 归一后切片导致原文字符 `[start, end)` 错位 | 逐字符簇建立对齐表映射至原始字符切片及 UTF-8 字节区间 | `src/musical_reed_query/reed_strength_lexer/strength_tokenizer.py:111` | `tests/test_reed_strength_lexer.py::TestReedStrengthLexer::test_anti_naive_nfkc_combining_marks_and_fullwidth` |
 | 束搜索预算与合法序列约束 | 束搜索偏向极短路径、出现重复节点循环或把软号改写成硬号；直觉处理易导致：原始累加分导致退化，且忽略乐器与刚度带跨度 | Wu 长度归一化 + `no_repeat_ngram` 阻断 + 乐器/切口/刚度漂移转移掩码 | `src/musical_reed_query/mouthpiece_syngraph/compat_graph.py:134` | `tests/test_mouthpiece_syngraph.py::TestMouthpieceSyngraph::test_beam_blocks_soft_to_hard_and_cut_mismatch` |
 | 版本与参数变更缓存自动失效 | 发布新词典或回滚后下游仍命中旧配置下的缓存结果；直觉处理易导致：上游参数已变而图谱、批次闸与打分器继续复用陈旧缓存 | 缓存键绑定 `(edition_id, config_hash)`，发版/回滚触发三模块 `invalidate_edition` | `src/musical_reed_query/reed_dict_publisher/service.py:176` | `tests/test_pipeline_e2e.py::TestPipelineEndToEnd::test_cross_module_config_propagation_invariant` |
+| 同单重试重复出回执/重复占替补 | 网络重试被当成新询单，重复生成阻断单并重复占用替补批次；直觉处理易导致：一张订单挂多张互相矛盾的回执、替补库存被重试耗尽 | 幂等键 + 部分唯一索引保证每单仅一张活跃回执；重试原样返回首张，替补预留表 `UNIQUE(order_id, blocked_lot_code)` 只占一次 | `src/musical_reed_query/query_receipt_gate/receipt_store.py:26` | `tests/test_query_receipt_gate.py::TestQueryReceiptGate::test_retry_reuses_first_receipt_no_duplicate_ticket_or_reservation` |
+| 晚到召回的生效时点裁决 | 召回记录在询单之后才入库；直觉处理易导致：按询单时点永久放行，或忽略半开窗把生效前订单也拦下 | 再确认以 `recheck_at` 重跑 `[valid_from, valid_until)`：生效前保留原回执，生效后以取代方式追加阻断回执并附替补凭证 | `src/musical_reed_query/query_receipt_gate/service.py:183` | `tests/test_query_receipt_gate.py::TestLateRecallReconfirm` |
+| 写错切口借道规避召回 | 携召回批号却把切口/SKU 填成另一款；直觉处理易导致：批号与 SKU 不匹配时规则不命中而错误放行 | 批号权威裁决：先按批号（忽略 SKU）匹配活动规则，不匹配时追加 `LOT_RECALL_SKU_MISMATCH_BLOCKED` 仍阻断 | `src/musical_reed_query/discontinued_lot_gate/service.py:119` | `tests/test_query_receipt_gate.py::TestLotAuthoritativeGuard::test_recalled_lot_with_wrong_cut_cannot_bypass_gate` |
+| 错版词典回滚的重算边界 | 错版放行的回执与无关历史回执混在一起；全量重算会推翻无关历史，仅按坏版本批号又会漏掉被删召回 | 受影响批号取坏版本与目标版本规则内容差异；`ReworkScope` 显式选择全量或仅受影响批号，错误 `ORDERABLE` 必被纠正、无关回执不动 | `src/musical_reed_query/pipeline.py:386` | `tests/test_query_receipt_gate.py::TestRollbackReceiptRework` |
+| 倒挂有效窗发版 | 批号规则 `valid_from >= valid_until`；直觉处理易导致：半开窗恒不命中，召回规则静默失效 | 发版提交前 `validate_lot_windows` 校验，倒挂即抛 `ERR_INVALID_LOT_WINDOW`（422），活动指针不变 | `src/musical_reed_query/reed_dict_publisher/service.py:140` | `tests/test_query_receipt_gate.py::TestInvertedWindowRejection` |
 
 ## 4. 核心不变式与一致性约束
 
@@ -43,6 +49,7 @@
 - 字符切片不变量：词法器输出的每个 `LexedSpan` 必须满足 `raw_text[char_start:char_end] == raw_slice` 且 `raw_text.encode("utf-8")[utf8_byte_start:utf8_byte_end].decode("utf-8") == raw_slice`。
 - 版本传播不变量：每次词典 `deploy_edition` 或 `rollback_edition` 均将最新 `(edition_id, config_hash)` 原子推进并清空下游三个模块的陈旧缓存，同时在 `reed_rewrite_ledger` 落盘一条哈希链可验的 `EDITION_TRANSITION` 记录。
 - 账本防篡改不变量：任意篡改 SQLite 中任一审计记录的 `payload_json` 或 `prev_hash` 字段，`verify_integrity()` 均精确定位 `broken_seq_id`。
+- 回执幂等不变量：每个幂等键任意时刻仅一张活跃回执；同单重试返回首张且不新增账本行、不重复占用替补批次；晚到召回再确认与回滚重算只以追加取代行的方式演进，历史回执不可物理覆盖。
 
 ## 5. 运行边界与非目标范围
 

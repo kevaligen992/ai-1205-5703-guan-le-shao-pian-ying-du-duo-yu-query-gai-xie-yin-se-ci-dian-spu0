@@ -116,13 +116,22 @@ class DiscontinuedLotGateService:
             self._cache[cache_key] = decision
             return decision
 
-        hits, multi_overlap = select_active_lot_rules(
+        # Lot-authoritative guard: a recalled/discontinued lot code blocks regardless of the SKU
+        # (cut) supplied with the inquiry. A misspelled or wrong cut must never bypass the recall.
+        lot_only_hits, lot_overlap = select_active_lot_rules(
+            self._rules,
+            lot_code=norm_lot,
+            sku_id=None,
+            eval_utc=eval_utc,
+        )
+        sku_hits, sku_overlap = select_active_lot_rules(
             self._rules,
             lot_code=norm_lot,
             sku_id=sku_id or None,
             eval_utc=eval_utc,
         )
-        if not hits:
+
+        if not lot_only_hits:
             decision = LotBlockDecision(
                 blocked=False,
                 disposition=LotDisposition.ALLOWED,
@@ -136,23 +145,29 @@ class DiscontinuedLotGateService:
             self._cache[cache_key] = decision
             return decision
 
-        winner = hits[0]
+        winner = lot_only_hits[0]
         diags: list[str] = []
-        if multi_overlap:
-            diags.append(f"OVERLAP_CONFLICT:{len(hits)}_ACTIVE_RULES_RESOLVED_BY_PRIORITY_{winner.priority}")
+        if lot_overlap or sku_overlap:
+            diags.append(f"OVERLAP_CONFLICT:{len(lot_only_hits)}_ACTIVE_RULES_RESOLVED_BY_PRIORITY_{winner.priority}")
+        if not sku_hits:
+            # The lot is under an active recall window but no rule matches the claimed SKU/cut:
+            # the lot identity stays authoritative, so we block instead of releasing the order.
+            diags.append(
+                "LOT_RECALL_SKU_MISMATCH_BLOCKED:requested_cut_does_not_match_recall_rule"
+            )
 
         decision = LotBlockDecision(
             blocked=winner.disposition in {LotDisposition.BLOCKED_RECALL, LotDisposition.DISCONTINUED_NO_REWRITE},
             disposition=winner.disposition,
             lot_code=winner.lot_code,
-            sku_id=winner.sku_id,
+            sku_id=sku_id or winner.sku_id,
             evaluated_at_utc=eval_iso,
             edition_id=self._edition_id,
             config_hash=self._config_hash,
             reason=winner.reason,
             replacement_sku=winner.replacement_sku or None,
             replacement_lot=winner.replacement_lot or None,
-            overlap_detected=multi_overlap,
+            overlap_detected=lot_overlap or sku_overlap,
             matched_window=(winner.valid_from.isoformat(), winner.valid_until.isoformat()),
             cache_hit=False,
             diagnostics=tuple(diags),

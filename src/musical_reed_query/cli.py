@@ -29,11 +29,16 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_q = sub.add_parser("query", help="Rewrite and score a single multilingual reed query")
     p_q.add_argument("text", help="Raw query string")
+    p_q.add_argument("--order-id", default=None, help="Stable order id used as the receipt idempotency scope")
     p_q.add_argument("--tip-mm", type=float, default=None, help="Mouthpiece tip opening in mm")
     p_q.add_argument("--facing", default=None, help="Mouthpiece facing length (short/medium/medium_long/long)")
     p_q.add_argument("--timbre", default=None, help="Target timbre archetype")
     p_q.add_argument("--lot", default="", help="Requested cane lot code")
     p_q.add_argument("--at", default=None, help="UTC ISO-8601 timestamp for lot gate evaluation")
+
+    p_rc = sub.add_parser("reconfirm", help="Re-confirm an order receipt against late-effective recalls")
+    p_rc.add_argument("--order-id", required=True, help="Order id whose receipts must be re-confirmed")
+    p_rc.add_argument("--at", required=True, help="UTC ISO-8601 re-confirmation instant")
 
     p_dep = sub.add_parser("deploy", help="Deploy a new dictionary edition with optimistic locking")
     p_dep.add_argument("--edition-id", required=True, help="New edition identifier")
@@ -71,12 +76,15 @@ def main(argv: Sequence[str] | None = None) -> int:
         elif args.command == "query":
             out = pipe.run_query(
                 args.text,
+                order_id=args.order_id,
                 mouthpiece_tip_mm=args.tip_mm,
                 mouthpiece_facing=args.facing,
                 target_timbre=args.timbre,
                 requested_lot=args.lot,
                 evaluated_at=args.at,
             )
+        elif args.command == "reconfirm":
+            out = pipe.reconfirm_order(order_id=args.order_id, recheck_at=args.at)
         elif args.command == "deploy":
             override = None
             if args.temperature is not None:
@@ -91,7 +99,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             out = pipe.rollback_edition(
                 expected_version=args.expected_version,
                 target_version=args.target_version,
-            ).to_dict()
+            )
         else:
             parser.print_help()
             return 2

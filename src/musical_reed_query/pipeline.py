@@ -8,6 +8,7 @@ from typing import Any
 
 from musical_reed_query.cane_cut_normalizer import CaneCutNormalizerService
 from musical_reed_query.core import (
+    canonical_json_hash,
     load_json_asset,
     project_root_dir,
     resolve_state_dir,
@@ -23,10 +24,15 @@ from musical_reed_query.reed_dict_publisher import (
     ReedDictPublisherService,
 )
 from musical_reed_query.reed_rewrite_ledger import (
+    EditionTransitionEvent,
     ReedRewriteLedgerService,
     RewriteLedgerRecord,
 )
 from musical_reed_query.reed_strength_lexer import ReedStrengthLexerService
+from musical_reed_query.query_receipt_gate import (
+    QueryReceiptService,
+    ReworkScope,
+)
 from musical_reed_query.timbre_logit_scorer import TimbreLogitScorerService
 from musical_reed_query.timbre_logit_scorer.acoustic_calibrator import (
     decimal_logsumexp_oracle,
@@ -113,6 +119,10 @@ class ReedQueryPipeline:
             ood_distance_threshold=float(self.policy_cfg.get("ood_distance_threshold", 3.2)),
         )
         self.ledger = ReedRewriteLedgerService(self.state_dir / "reed_ledger.sqlite")
+        self.receipts = QueryReceiptService(self.state_dir / "query_receipts.sqlite")
+        self.rework_scope = ReworkScope(
+            str(self.policy_cfg.get("receipt_rework_scope", "AFFECTED_LOTS_ONLY")).upper()
+        )
         self.publisher = ReedDictPublisherService(
             self.state_dir / "reed_editions.sqlite",
             syngraph=self.syngraph,
@@ -147,11 +157,25 @@ class ReedQueryPipeline:
             return 0.0
         return round(min(1.0, score), 4)
 
+    def _evaluate_query_lot(self, *, lot_code: str, source_sku: str, evaluated_at: Any) -> Any:
+        """Lot-authoritative verdict: an explicitly queried lot is blocked even if its cut/SKU is wrong.
+
+        The lot gate is evaluated on the lot code itself so a misspelled cut cannot bypass a
+        recall; the SKU is still supplied for diagnostics but never downgrades a lot-level block.
+        """
+        decision = self.lot_gate.evaluate_lot(
+            lot_code=lot_code,
+            sku_id=source_sku or "",
+            evaluated_at=evaluated_at,
+        )
+        return decision
+
     def run_query(
         self,
         raw_text: str,
         *,
         query_id: str = "Q-ADHOC",
+        order_id: str | None = None,
         mouthpiece_tip_mm: float | None = None,
         mouthpiece_facing: str | None = None,
         target_timbre: str | None = None,
@@ -159,8 +183,32 @@ class ReedQueryPipeline:
         evaluated_at: str | datetime | None = None,
         record_ledger: bool = True,
     ) -> dict[str, Any]:
-        """Execute the full multilingual reed query rewrite, lot gate, and timbre calibration chain."""
+        """Execute the full multilingual reed query rewrite, lot gate, and timbre calibration chain.
+
+        Exactly one receipt is issued per order inquiry. Retries carrying the same order/request
+        reuse the first receipt: no duplicate block ticket is generated and no additional
+        substitution batch is reserved.
+        """
         active_ed = self.publisher.active_edition()
+        resolved_order_id = (order_id or query_id or "Q-ADHOC").strip().upper()
+        idempotency_key = QueryReceiptService.build_idempotency_key(
+            order_id=resolved_order_id,
+            raw_text=raw_text,
+            requested_lot=requested_lot,
+            evaluated_at=evaluated_at,
+            mouthpiece_tip_mm=mouthpiece_tip_mm,
+            mouthpiece_facing=mouthpiece_facing,
+            target_timbre=target_timbre,
+        )
+        request_fingerprint = QueryReceiptService.build_request_fingerprint(
+            raw_text=raw_text,
+            requested_lot=requested_lot,
+            evaluated_at=evaluated_at,
+            mouthpiece_tip_mm=mouthpiece_tip_mm,
+            mouthpiece_facing=mouthpiece_facing,
+            target_timbre=target_timbre,
+        )
+
         lexed = self.lexer.analyze(raw_text)
         lex_cov = self._compute_lexical_coverage(lexed)
 
@@ -182,9 +230,9 @@ class ReedQueryPipeline:
         )
 
         query_lot = requested_lot.strip().upper() or (lexed.lot_codes[0] if lexed.lot_codes else "")
-        query_lot_decision = self.lot_gate.evaluate_lot(
+        query_lot_decision = self._evaluate_query_lot(
             lot_code=query_lot,
-            sku_id=rewrite_res.source_sku or "",
+            source_sku=rewrite_res.source_sku or "",
             evaluated_at=evaluated_at,
         )
 
@@ -242,8 +290,38 @@ class ReedQueryPipeline:
                 )
 
         top_sku = final_recs[0]["sku_id"] if final_recs else None
+        recommended_skus = tuple(item["sku_id"] for item in final_recs)
+        request_context = {
+            "raw_text": raw_text,
+            "requested_lot": query_lot,
+            "evaluated_at": query_lot_decision.evaluated_at_utc,
+            "mouthpiece_tip_mm": mouthpiece_tip_mm,
+            "mouthpiece_facing": mouthpiece_facing or (lexed.facing_hint if lexed else None),
+            "target_timbre": target_timbre
+            or (lexed.timbre_hints[0] if lexed.timbre_hints else "balanced_orchestral"),
+            "source_sku": rewrite_res.source_sku or "",
+            "query_id": query_id,
+            "order_id": resolved_order_id,
+        }
+        # The store is the authority on whether this is a genuine first issue or a retry/race.
+        receipt, freshly_issued, reservation = self.receipts.issue_receipt(
+            idempotency_key=idempotency_key,
+            order_id=resolved_order_id,
+            query_id=query_id,
+            evaluated_at_utc=query_lot_decision.evaluated_at_utc,
+            edition_id=active_ed.edition_id,
+            config_hash=active_ed.config_hash,
+            lot_decision=query_lot_decision.to_dict(),
+            recommended_skus=recommended_skus,
+            is_ood=timbre_res.is_ood,
+            request_fingerprint=request_fingerprint,
+            request_context=request_context,
+            ledger_seq_id=None,
+        )
+        # Only the thread/request that actually created the receipt writes the hash-chained audit
+        # row; concurrent retries and ordinary retries append nothing and reuse the first receipt.
         ledger_entry = None
-        if record_ledger:
+        if record_ledger and freshly_issued:
             ledger_entry = self.ledger.record_query_rewrite(
                 RewriteLedgerRecord(
                     query_id=query_id,
@@ -257,6 +335,9 @@ class ReedQueryPipeline:
                     free_energy=timbre_res.free_energy,
                     payload={
                         "query_id": query_id,
+                        "order_id": resolved_order_id,
+                        "idempotency_key": idempotency_key,
+                        "receipt_id": receipt.receipt_id,
                         "detected_language": lexed.detected_language,
                         "normalized_stiffness": round(normalized.stiffness_index, 4),
                         "top_target_sku": top_sku,
@@ -265,9 +346,16 @@ class ReedQueryPipeline:
                     },
                 )
             )
+        ledger_seq_id = ledger_entry["seq_id"] if ledger_entry else receipt.ledger_seq_id
 
         return {
             "query_id": query_id,
+            "order_id": resolved_order_id,
+            "idempotency_key": idempotency_key,
+            "receipt": receipt.to_dict(),
+            "receipt_freshly_issued": freshly_issued,
+            "retry_reused": not freshly_issued,
+            "substitution_reservation": reservation,
             "edition_id": active_ed.edition_id,
             "config_hash": active_ed.config_hash,
             "lexical_coverage": lex_cov,
@@ -278,7 +366,7 @@ class ReedQueryPipeline:
             "discontinued_block_tickets": blocked_tickets,
             "timbre_scoring": timbre_res.to_dict(),
             "final_recommendations": final_recs,
-            "ledger_seq_id": ledger_entry["seq_id"] if ledger_entry else None,
+            "ledger_seq_id": ledger_seq_id,
         }
 
     def deploy_edition(
@@ -300,12 +388,127 @@ class ReedQueryPipeline:
             notes=notes,
         )
 
-    def rollback_edition(self, *, expected_version: int, target_version: int | None = None) -> EditionDeployOutcome:
-        """Roll back to a prior edition and invalidate downstream caches."""
-        return self.publisher.rollback_edition(
+    def rollback_edition(
+        self,
+        *,
+        expected_version: int,
+        target_version: int | None = None,
+        remediate_receipts: bool = True,
+        rework_scope: ReworkScope | None = None,
+    ) -> dict[str, Any]:
+        """Roll back to a prior edition, invalidate caches, and rework receipts within the set boundary.
+
+        The rework boundary is configurable via ``rework_scope`` or the policy's
+        ``receipt_rework_scope``: full recompute vs. only the lots whose rules differ between the
+        rolled-back (wrong) edition and the restored target. Unrelated historical receipts are
+        never overturned.
+        """
+        active_before = self.publisher.active_edition()
+        target_record = self._resolve_rollback_target(target_version)
+        affected_lot_codes = _diff_affected_lot_codes(
+            wrong_payload=active_before.payload,
+            restored_payload=target_record.payload,
+        )
+        outcome = self.publisher.rollback_edition(
             expected_version=expected_version,
             target_version=target_version,
         )
+        restored = self.publisher.active_edition()
+        remediation = None
+        if remediate_receipts:
+            remediation = self.remediate_receipts_after_rollback(
+                affected_lot_codes=affected_lot_codes,
+                rework_scope=rework_scope or self.rework_scope,
+                active_edition_id=restored.edition_id,
+                active_config_hash=restored.config_hash,
+            )
+        return {
+            "rollback": outcome.to_dict(),
+            "receipt_remediation": remediation.to_dict() if remediation is not None else None,
+        }
+
+    def _resolve_rollback_target(self, target_version: int | None) -> Any:
+        """Return the edition record that a rollback will restore, without mutating state."""
+        editions = {record.version_num: record for record in self.publisher.list_editions()}
+        if target_version is not None:
+            if target_version not in editions:
+                return self.publisher.active_edition()
+            return editions[target_version]
+        current = self.publisher.active_edition().version_num
+        priors = sorted(ver for ver in editions if ver < current)
+        return editions[priors[-1]] if priors else self.publisher.active_edition()
+
+    def remediate_receipts_after_rollback(
+        self,
+        *,
+        affected_lot_codes: tuple[str, ...] | list[str],
+        rework_scope: ReworkScope,
+        active_edition_id: str | None = None,
+        active_config_hash: str | None = None,
+    ) -> Any:
+        """Re-evaluate persisted receipts under the restored edition, bounded by ``rework_scope``."""
+        active = self.publisher.active_edition()
+        edition_id = active_edition_id or active.edition_id
+        config_hash = active_config_hash or active.config_hash
+
+        def _lot_recheck(*, lot_code: str, sku_id: str, evaluated_at: Any) -> dict[str, Any]:
+            return self.lot_gate.evaluate_lot(
+                lot_code=lot_code,
+                sku_id=sku_id,
+                evaluated_at=evaluated_at,
+            ).to_dict()
+
+        def _lot_resolver(receipt: Any) -> tuple[str, str]:
+            context = self.receipts.get_request_context(receipt.idempotency_key) or {}
+            lot_code = str(context.get("requested_lot", "")).strip().upper()
+            if not lot_code and receipt.block_ticket is not None:
+                lot_code = str(receipt.block_ticket.get("lot_code", "")).strip().upper()
+            return lot_code, str(context.get("source_sku", ""))
+
+        return self.receipts.remediate_after_rollback(
+            scope=rework_scope,
+            affected_lot_codes=tuple(affected_lot_codes),
+            active_edition_id=edition_id,
+            active_config_hash=config_hash,
+            lot_recheck=_lot_recheck,
+            lot_resolver=_lot_resolver,
+        )
+
+    def reconfirm_order(self, *, order_id: str, recheck_at: str | datetime | None) -> dict[str, Any]:
+        """Re-confirm an order's receipts against recall rules effective at ``recheck_at`` UTC.
+
+        A recall arriving after the original inquiry blocks the order once it becomes effective;
+        the half-open effective time is re-evaluated, so pre-effective re-confirmation stays open.
+        """
+        def _lot_recheck(*, lot_code: str, sku_id: str, evaluated_at: Any) -> dict[str, Any]:
+            return self.lot_gate.evaluate_lot(
+                lot_code=lot_code,
+                sku_id=sku_id,
+                evaluated_at=evaluated_at,
+            ).to_dict()
+
+        receipts = self.receipts.reconfirm_order(
+            order_id=order_id.strip().upper(),
+            recheck_at=recheck_at,
+            lot_recheck=_lot_recheck,
+        )
+        active = self.publisher.active_edition()
+        ledger_event = self.ledger.record_edition_transition(
+            EditionTransitionEvent(
+                action="RECONFIRM_ORDER",
+                edition_id=active.edition_id,
+                version_num=active.version_num,
+                config_hash=active.config_hash,
+                invalidated_caches={"receipts_reconfirmed": len(receipts)},
+                actor=f"order:{order_id.strip().upper()}",
+            )
+        )
+        return {
+            "order_id": order_id.strip().upper(),
+            "recheck_at": recheck_at,
+            "receipts": [r.to_dict() for r in receipts],
+            "ledger_seq_id": ledger_event["seq_id"],
+        }
 
     def run_batch_demo(self, queries_path: str | Path | None = None) -> dict[str, Any]:
         """Run all realistic multilingual queries from sample_data and verify the ledger hash chain."""
@@ -414,5 +617,40 @@ class ReedQueryPipeline:
             "guard_44_ood_rejected": ood_res["timbre_scoring"]["is_ood"],
             "guard_26_stale_lock_rejected": stale_rejected,
             "guard_54_invalidated_on_deploy": deploy_out.invalidated_caches,
-            "guard_54_rolled_back_to_edition": rollback_out.edition.edition_id,
+            "guard_54_rolled_back_to_edition": rollback_out["rollback"]["edition"]["edition_id"],
+            "guard_54_receipt_remediation": rollback_out["receipt_remediation"],
         }
+
+
+def _index_lot_rules(payload: dict[str, Any]) -> dict[tuple[str, str], str]:
+    """Map (lot_code, sku_id) rule identity to a canonical hash of its rule content."""
+    index: dict[tuple[str, str], str] = {}
+    for item in payload.get("lots", ()):
+        lot_code = str(item.get("lot_code", "")).strip().upper()
+        sku_id = str(item.get("sku_id", "")).strip()
+        if not lot_code:
+            continue
+        index[(lot_code, sku_id)] = canonical_json_hash(item)
+    return index
+
+
+def _diff_affected_lot_codes(
+    *,
+    wrong_payload: dict[str, Any],
+    restored_payload: dict[str, Any],
+) -> tuple[str, ...]:
+    """Lot codes whose rule set changed between the wrong edition and the restored edition.
+
+    Covers rules missing in the wrong edition (dropped recalls), added rules, and modified
+    windows/dispositions, so affected-only rework still catches erroneous releases.
+    """
+    wrong_index = _index_lot_rules(wrong_payload)
+    restored_index = _index_lot_rules(restored_payload)
+    affected: set[str] = set()
+    for key, restored_hash in restored_index.items():
+        if wrong_index.get(key) != restored_hash:
+            affected.add(key[0])
+    for key in wrong_index:
+        if key not in restored_index:
+            affected.add(key[0])
+    return tuple(sorted(affected))

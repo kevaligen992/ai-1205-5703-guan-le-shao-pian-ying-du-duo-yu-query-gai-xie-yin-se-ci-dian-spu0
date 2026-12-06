@@ -6,6 +6,7 @@ from .contracts import (
     LotDisposition,
     LotOverlapConflict,
 )
+from .lot_recall_guard import validate_lot_windows
 from .service import DiscontinuedLotGateService
 
 __all__ = [
@@ -14,4 +15,5 @@ __all__ = [
     "LotBlockDecision",
     "LotDisposition",
     "LotOverlapConflict",
+    "validate_lot_windows",
 ]
